@@ -97,9 +97,9 @@ tr.hastop td{border-bottom:0}
 
   <div class="controls">
     <span><span class="lbl">País</span><span class="seg" id="fCountry">
-      <button data-v="all" class="on">Todos</button><button data-v="ES">España</button><button data-v="PT">Portugal</button><button data-v="IE">Irlanda</button></span></span>
+      <button data-v="all">Todos</button><button data-v="ES" class="on">España</button><button data-v="PT">Portugal</button><button data-v="IE">Irlanda</button></span></span>
     <span><span class="lbl">Cálculo</span><span class="seg" id="fMode">
-      <button data-v="solo" class="on">Cada uno por separado</button><button data-v="both">Los dos inscritos</button></span></span>
+      <button data-v="solo">Cada uno por separado</button><button data-v="both" class="on">Los dos inscritos</button></span></span>
     <label><input type="checkbox" id="fOnly" checked> Solo pruebas con resultado</label>
   </div>
 
@@ -117,7 +117,19 @@ const API = "https://www.worldcubeassociation.org/api/v0";
 const SINGLE_EV = new Set(["333bf","444bf","555bf","333mbf"]);
 let DATA = null, IDS = [], CLS = {};
 function setStatus(s){ document.getElementById("status").textContent = s; }
-async function getJSON(u){ const r = await fetch(API+u); if(!r.ok) throw new Error(r.status+" "+u); return r.json(); }
+async function getJSON(u, tries=5){
+  let last;
+  for (let i=0;i<tries;i++){
+    try {
+      const r = await fetch(API+u);
+      if (r.ok) return await r.json();
+      last = new Error(r.status+" "+u);
+      if (r.status!==429 && r.status<500) throw last;
+    } catch(e){ last = e; if (String(e.message||"").match(/^4(0[0-9]|1[0-9]|2[0-8])\b/)) throw e; }
+    await new Promise(res => setTimeout(res, 800*Math.pow(2,i) + Math.random()*400));
+  }
+  throw last;
+}
 async function pool(items, n, fn){ const out=[]; let i=0, done=0;
   await Promise.all(Array.from({length:n}, async()=>{ while(i<items.length){ const k=i++; out[k]=await fn(items[k]); setStatus(`Cargando competiciones… ${++done}/${items.length}`);} }));
   return out; }
@@ -174,7 +186,6 @@ async function load(ids){
   IDS = ids; CLS = {[ids[0]]:"a", [ids[1]]:"m"};
   setStatus(`Actualizado: ${DATA.genTime}`);
   render();
-  runSims(DATA);
 }
 function start(){
   const q = new URLSearchParams(location.search);
@@ -192,7 +203,7 @@ document.getElementById("idForm").addEventListener("submit", e => {
 });
 
 const MONTHS = ["ene","feb","mar","abr","may","jun","jul","ago","sep","oct","nov","dic"];
-let st = {country:"all", mode:"solo", only:true};
+let st = {country:"ES", mode:"both", only:true};
 
 function fmtTime(v, ev, type){
   if (v==null) return null;
@@ -251,8 +262,10 @@ const RES_CACHE = {};
 const SIM_SKIP = new Set(["333mbf"]);
 function shortName(n){ return n.split(" ").slice(0,2).join(" "); }
 async function recentAttempts(wid, ev){
-  if (!RES_CACHE[wid]) RES_CACHE[wid] = getJSON(`/persons/${wid}/results`).catch(()=>[]);
-  const R = (await RES_CACHE[wid]).filter(r => r.event_id===ev).sort((a,b)=>b.id-a.id);
+  if (!RES_CACHE[wid]) RES_CACHE[wid] = getJSON(`/persons/${wid}/results`).catch(() => { delete RES_CACHE[wid]; return null; });
+  const all = await RES_CACHE[wid];
+  if (all === null) return null;
+  const R = all.filter(r => r.event_id===ev).sort((a,b)=>b.id-a.id);
   const att = [];
   for (const r of R){ for (const a of r.attempts){ if (a===0 || a===-2) continue; att.push(a<0 ? null : a); } if (att.length>=60) break; }
   return att;
@@ -287,44 +300,57 @@ function simulateEvent(field, pools, rounds){
   }
   return {pod, win};
 }
-async function runSims(data){
-  const myData = data;
-  for (const c of data.comps){
+function simCandidates(c){
+  if (!c.accepted) return [];
+  return c.events.filter(ev => !SIM_SKIP.has(ev.id) && IDS.some(id => ev.p[id].has && rankOf(c, ev, id) <= CAND));
+}
+async function simComp(c){
+  const myData = DATA;
+  const cand = simCandidates(c);
+  c.sim = {state:"running", rows:[], done:0, total:cand.length}; render();
+  for (const ev of cand){
+    const others = ev.others.filter(o=>o.wid).sort((x,y)=>lt(x.k,y.k)?-1:lt(y.k,x.k)?1:0).slice(0,FIELD);
+    const chicos = IDS.filter(id => ev.p[id].has);
+    const field = others.map(o=>o.wid).concat(chicos);
+    const pools = {};
+    await pool(field, 3, async w => { pools[w] = await recentAttempts(w, ev.id); });
     if (DATA !== myData) return;
-    if (!c.accepted) continue;
-    const cand = c.events.filter(ev => !SIM_SKIP.has(ev.id) && IDS.some(id => ev.p[id].has && ev.p[id].solo <= CAND));
-    if (!cand.length) continue;
-    c.sim = {state:"running", rows:[]}; render();
-    setStatus(`Actualizado: ${DATA.genTime} · calculando opciones de podio: ${c.name}…`);
-    for (const ev of cand){
-      const others = ev.others.filter(o=>o.wid).sort((x,y)=>lt(x.k,y.k)?-1:lt(y.k,x.k)?1:0).slice(0,FIELD);
-      const chicos = IDS.filter(id => ev.p[id].has);
-      const field = others.map(o=>o.wid).concat(chicos);
-      const nameOf = {}; others.forEach(o=>nameOf[o.wid]=o.name); chicos.forEach(id=>nameOf[id]=DATA.people[id].name);
-      const pools = {};
-      await pool(field, 6, async w => { pools[w] = await recentAttempts(w, ev.id); });
+    const shown = chicos.filter(id => rankOf(c, ev, id) <= CAND);
+    const failed = field.filter(w => pools[w] === null);
+    if (failed.length){
+      shown.forEach(id => c.sim.rows.push({ev:ev.id, id, failed:failed.length}));
+    } else {
       const {pod, win} = simulateEvent(field, pools, ev.rounds);
-      chicos.forEach(id => {
-        const pp = 100*pod[id]/SIMS, pw = 100*win[id]/SIMS;
-        if (!(ev.p[id].solo <= CAND)) return;
+      shown.forEach(id => {
         const riv = others.map(o=>({n:shortName(o.name), p:100*pod[o.wid]/SIMS})).filter(r=>r.p>=10).sort((a,b)=>b.p-a.p).slice(0,3);
-        c.sim.rows.push({ev:ev.id, id, pp, pw, riv});
+        c.sim.rows.push({ev:ev.id, id, pp:100*pod[id]/SIMS, pw:100*win[id]/SIMS, riv});
       });
     }
-    c.sim.state = "done"; render();
+    c.sim.done++; render();
   }
-  if (DATA === myData) setStatus(`Actualizado: ${DATA.genTime}`);
+  c.sim.state = c.sim.rows.some(r=>r.failed) ? "partial" : "done"; render();
 }
+document.addEventListener("click", e => {
+  const b = e.target.closest("button[data-sim]"); if (!b || !DATA) return;
+  const c = DATA.comps.find(x => x.id === b.dataset.sim);
+  if (c && !(c.sim && c.sim.state==="running")) simComp(c);
+});
 function fmtPct(x){ return x>=99.5 ? ">99%" : x<1 ? "<1%" : Math.round(x)+"%"; }
 function simBlock(c){
-  if (!c.sim) return "";
-  if (c.sim.state==="running" && !c.sim.rows.length) return `<div class="sim"><div class="sh">Opciones de podio</div><span class="none">Calculando…</span></div>`;
-  const rows = c.sim.rows.slice().sort((a,b)=>b.pp-a.pp);
-  if (!rows.length) return "";
-  return `<div class="sim"><div class="sh">Opciones de podio (simulación)${c.sim.state==="running"?" · calculando…":""}</div>` + rows.map(r => `<div class="sr">
-     <b>${EV[r.ev]||r.ev}</b> <span class="who ${CLS[r.id]}">${shortName(DATA.people[r.id].name)}</span>
-     <span><span class="bar"><i style="width:${Math.min(100,r.pp)}%"></i></span> podio <span class="pct">${fmtPct(r.pp)}</span> · gana <span class="pct">${fmtPct(r.pw)}</span></span>
-     <span class="riv">${r.riv.length ? "Rivales: "+r.riv.map(x=>`${x.n} (${fmtPct(x.p)})`).join(", ") : ""}</span></div>`).join("") + `</div>`;
+  const cand = simCandidates(c);
+  if (!cand.length) return "";
+  const btn = (txt) => `<button data-sim="${c.id}" style="font:inherit;font-size:13px;padding:6px 12px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer">${txt}</button>`;
+  const names = [...new Set(cand.flatMap(ev => IDS.filter(id => ev.p[id].has && rankOf(c,ev,id) <= CAND).map(id => shortName(DATA.people[id].name))))].join(" y ");
+  if (!c.sim) return `<div class="sim"><div class="sh">Opciones de podio</div><div class="sr">${btn("Calcular opciones de podio")} <span class="riv">${names} ${names.includes(" y ")?"están":"está"} en el top 5 en ${cand.map(ev=>EV[ev.id]||ev.id).join(", ")}. Tarda unos segundos.</span></div></div>`;
+  const rows = c.sim.rows.slice().sort((a,b)=>(b.pp??-1)-(a.pp??-1));
+  const head = c.sim.state==="running" ? ` · calculando ${c.sim.done}/${c.sim.total}…` : "";
+  const body = rows.map(r => r.failed
+    ? `<div class="sr"><b>${EV[r.ev]||r.ev}</b> <span class="who ${CLS[r.id]}">${shortName(DATA.people[r.id].name)}</span> <span class="none">No se pudo calcular: la WCA no devolvió el historial de ${r.failed} rival${r.failed>1?"es":""}.</span></div>`
+    : `<div class="sr"><b>${EV[r.ev]||r.ev}</b> <span class="who ${CLS[r.id]}">${shortName(DATA.people[r.id].name)}</span>
+       <span><span class="bar"><i style="width:${Math.min(100,r.pp)}%"></i></span> podio <span class="pct">${fmtPct(r.pp)}</span> · gana <span class="pct">${fmtPct(r.pw)}</span></span>
+       <span class="riv">${r.riv.length ? "Rivales: "+r.riv.map(x=>`${x.n} (${fmtPct(x.p)})`).join(", ") : "Sin rivales con más del 10%"}</span></div>`).join("");
+  const retry = c.sim.state==="partial" ? `<div class="sr">${btn("Reintentar")}</div>` : "";
+  return `<div class="sim"><div class="sh">Opciones de podio (simulación)${head}</div>${body || (c.sim.state==="running" ? '<span class="none">Descargando historiales…</span>' : "")}${retry}</div>`;
 }
 
 function render(){
@@ -379,7 +405,7 @@ function render(){
     `El puesto se calcula como en la psych sheet de la WCA: por mejor media y, a igualdad o sin media, por single (las pruebas a ciegas, solo por single). ` +
     `«Ya inscritos» no cuenta a las personas elegidas. «Cada uno por separado» da el puesto si solo se inscribe esa persona; «Los dos inscritos» lo da si van los dos. Donde ya están inscritos los dos en una prueba (por ejemplo, el Campeonato de España), se cuenta siempre a ambos. ` +
     `Quien no tiene resultado oficial en una prueba no recibe puesto en la psych sheet. ` +
-    `«Opciones de podio»: simulación de ${SIMS} competiciones por prueba con el formato real (rondas, cortes y formato de cada ronda), sorteando para cada uno tiempos de sus últimos solves oficiales en esa prueba (unos 60, DNF incluidos). Solo se calcula cuando Alex o Marcos están entre los ${CAND} primeros de la psych sheet de esa prueba; la simulación cuenta a los dos como inscritos (si tienen resultados en la prueba) frente a los ${FIELD} mejores del resto. Es una estimación.`;
+    `«Opciones de podio»: simulación de ${SIMS} competiciones por prueba con el formato real (rondas, cortes y formato de cada ronda), sorteando para cada uno tiempos de sus últimos solves oficiales en esa prueba (unos 60, DNF incluidos). Se calcula al pulsar el botón, solo en las pruebas donde Alex o Marcos están entre los ${CAND} primeros de la psych sheet; la simulación cuenta a los dos como inscritos (si tienen resultados en la prueba) frente a los ${FIELD} mejores del resto. Es una estimación.`;
 }
 
 function bindSeg(id, key){
