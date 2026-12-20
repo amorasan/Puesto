@@ -62,6 +62,15 @@ td.n{color:var(--muted);font-variant-numeric:tabular-nums}
 .regmark{font-size:10.5px;font-weight:700;color:var(--ok);margin-left:6px}
 .foot{color:var(--muted);font-size:12px;margin-top:28px;line-height:1.6}
 .empty{padding:14px 16px;color:var(--muted)}
+.sim{border-top:1px solid var(--line);padding:12px 16px 14px;font-size:13px}
+.sim .sh{font-size:11.5px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin-bottom:6px}
+.sim .sr{padding:5px 0;display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline}
+.sim .sr+.sr{border-top:1px dashed var(--line)}
+.sim .pct{font-weight:700;font-variant-numeric:tabular-nums}
+.sim .who.a{color:var(--a);font-weight:600}.sim .who.m{color:var(--m);font-weight:600}
+.sim .riv{color:var(--muted);font-size:12.5px}
+.bar{display:inline-block;width:70px;height:6px;border-radius:3px;background:var(--line);vertical-align:middle;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--ok)}
 tr.toprow td{padding:0 12px 12px;border-bottom:1px solid var(--line)}
 tr.hastop td{border-bottom:0}
 .top5{display:flex;flex-wrap:wrap;gap:6px;background:var(--bg);border-radius:10px;padding:8px 10px}
@@ -140,10 +149,11 @@ async function load(ids){
     const events = w.events.map(e => e.id).map(ev => {
       const others = acc.filter(p => p.registration.eventIds.includes(ev) && !ids.includes(p.wcaId)).map(p => {
         const pb = {}; (p.personalBests||[]).filter(b=>b.eventId===ev).forEach(b=>pb[b.type]=b.best);
-        return {k: keyOf(ev, pb.average??null, pb.single??null), name: p.name, a: pb.average??null, s: pb.single??null};
+        return {k: keyOf(ev, pb.average??null, pb.single??null), wid: p.wcaId, name: p.name, a: pb.average??null, s: pb.single??null};
       });
       const top = others.slice().sort((x,y)=>lt(x.k,y.k)?-1:lt(y.k,x.k)?1:0).slice(0,6);
-      const row = {id:ev, n:others.length, p:{}, top}, ks = {};
+      const wev = w.events.find(e=>e.id===ev);
+      const row = {id:ev, n:others.length, p:{}, top, others, rounds: wev.rounds.map(r=>({format:r.format, adv:r.advancementCondition}))}, ks = {};
       ids.forEach(id => {
         const r = people[id].pr[ev] || {}; const a = r.average??null, s = r.single??null;
         const k = keyOf(ev,a,s); ks[id]=k;
@@ -164,6 +174,7 @@ async function load(ids){
   IDS = ids; CLS = {[ids[0]]:"a", [ids[1]]:"m"};
   setStatus(`Actualizado: ${DATA.genTime}`);
   render();
+  runSims(DATA);
 }
 function start(){
   const q = new URLSearchParams(location.search);
@@ -235,6 +246,87 @@ function topRow(comp, ev){
   return `<tr class="toprow"><td colspan="${2+IDS.length}"><div class="top5"><span class="tl">Top 5 de la psych sheet${incl.size>1 && st.mode!=="both" && !inTop.every(id=>otherIn(comp,ev,id)) ? " · contando a los dos" : ""}</span>${items}</div></td></tr>`;
 }
 
+const SIMS = 4000, CAND = 5, FIELD = 12;
+const RES_CACHE = {};
+const SIM_SKIP = new Set(["333mbf"]);
+function shortName(n){ return n.split(" ").slice(0,2).join(" "); }
+async function recentAttempts(wid, ev){
+  if (!RES_CACHE[wid]) RES_CACHE[wid] = getJSON(`/persons/${wid}/results`).catch(()=>[]);
+  const R = (await RES_CACHE[wid]).filter(r => r.event_id===ev).sort((a,b)=>b.id-a.id);
+  const att = [];
+  for (const r of R){ for (const a of r.attempts){ if (a===0 || a===-2) continue; att.push(a<0 ? null : a); } if (att.length>=60) break; }
+  return att;
+}
+const BIG = 1e12;
+function pick(p){ const x = p[Math.floor(Math.random()*p.length)]; return x==null ? BIG : x; }
+function simRound(p, fmt){
+  if (!p.length) return BIG;
+  if (fmt==="a"){ const v=[pick(p),pick(p),pick(p),pick(p),pick(p)].sort((x,y)=>x-y); return v[3]>=BIG ? BIG : (v[1]+v[2]+v[3])/3; }
+  if (fmt==="m"){ const v=[pick(p),pick(p),pick(p)]; return v.some(x=>x>=BIG) ? BIG : (v[0]+v[1]+v[2])/3; }
+  const n = parseInt(fmt)||1; let b = BIG; for (let i=0;i<n;i++) b = Math.min(b, pick(p)); return b;
+}
+function simulateEvent(field, pools, rounds){
+  const pod = {}, win = {}; field.forEach(w=>{pod[w]=0; win[w]=0;});
+  for (let it=0; it<SIMS; it++){
+    let alive = field;
+    for (let i=0;i<rounds.length;i++){
+      const r = rounds[i], res = {};
+      alive.forEach(w => res[w] = simRound(pools[w], r.format) + Math.random()*1e-3);
+      const order = alive.slice().sort((x,y)=>res[x]-res[y]);
+      if (i < rounds.length-1 && r.adv){
+        let next = order.filter(x => res[x] < BIG);
+        if (r.adv.type==="ranking") next = next.slice(0, r.adv.level);
+        else if (r.adv.type==="percent") next = next.slice(0, Math.floor(order.length*r.adv.level/100));
+        else if (r.adv.type==="attemptResult") next = next.filter(x => res[x] < r.adv.level);
+        alive = next;
+      } else {
+        order.slice(0,3).forEach((x,j) => { if (res[x] < BIG){ pod[x]++; if (j===0) win[x]++; } });
+        break;
+      }
+    }
+  }
+  return {pod, win};
+}
+async function runSims(data){
+  const myData = data;
+  for (const c of data.comps){
+    if (DATA !== myData) return;
+    if (!c.accepted) continue;
+    const cand = c.events.filter(ev => !SIM_SKIP.has(ev.id) && IDS.some(id => ev.p[id].has && ev.p[id].solo <= CAND));
+    if (!cand.length) continue;
+    c.sim = {state:"running", rows:[]}; render();
+    setStatus(`Actualizado: ${DATA.genTime} · calculando opciones de podio: ${c.name}…`);
+    for (const ev of cand){
+      const others = ev.others.filter(o=>o.wid).sort((x,y)=>lt(x.k,y.k)?-1:lt(y.k,x.k)?1:0).slice(0,FIELD);
+      const chicos = IDS.filter(id => ev.p[id].has);
+      const field = others.map(o=>o.wid).concat(chicos);
+      const nameOf = {}; others.forEach(o=>nameOf[o.wid]=o.name); chicos.forEach(id=>nameOf[id]=DATA.people[id].name);
+      const pools = {};
+      await pool(field, 6, async w => { pools[w] = await recentAttempts(w, ev.id); });
+      const {pod, win} = simulateEvent(field, pools, ev.rounds);
+      chicos.forEach(id => {
+        const pp = 100*pod[id]/SIMS, pw = 100*win[id]/SIMS;
+        if (!(ev.p[id].solo <= CAND)) return;
+        const riv = others.map(o=>({n:shortName(o.name), p:100*pod[o.wid]/SIMS})).filter(r=>r.p>=10).sort((a,b)=>b.p-a.p).slice(0,3);
+        c.sim.rows.push({ev:ev.id, id, pp, pw, riv});
+      });
+    }
+    c.sim.state = "done"; render();
+  }
+  if (DATA === myData) setStatus(`Actualizado: ${DATA.genTime}`);
+}
+function fmtPct(x){ return x>=99.5 ? ">99%" : x<1 ? "<1%" : Math.round(x)+"%"; }
+function simBlock(c){
+  if (!c.sim) return "";
+  if (c.sim.state==="running" && !c.sim.rows.length) return `<div class="sim"><div class="sh">Opciones de podio</div><span class="none">Calculando…</span></div>`;
+  const rows = c.sim.rows.slice().sort((a,b)=>b.pp-a.pp);
+  if (!rows.length) return "";
+  return `<div class="sim"><div class="sh">Opciones de podio (simulación)${c.sim.state==="running"?" · calculando…":""}</div>` + rows.map(r => `<div class="sr">
+     <b>${EV[r.ev]||r.ev}</b> <span class="who ${CLS[r.id]}">${shortName(DATA.people[r.id].name)}</span>
+     <span><span class="bar"><i style="width:${Math.min(100,r.pp)}%"></i></span> podio <span class="pct">${fmtPct(r.pp)}</span> · gana <span class="pct">${fmtPct(r.pw)}</span></span>
+     <span class="riv">${r.riv.length ? "Rivales: "+r.riv.map(x=>`${x.n} (${fmtPct(x.p)})`).join(", ") : ""}</span></div>`).join("") + `</div>`;
+}
+
 function render(){
   const who = document.getElementById("who");
   who.innerHTML = IDS.map(id=>`<span class="chip ${CLS[id]}">${DATA.people[id].name} <a href="https://www.worldcubeassociation.org/persons/${id}" target="_blank" rel="noopener">${id}</a></span>`).join("");
@@ -278,6 +370,7 @@ function render(){
         <div class="tags">${tags.join("")}</div></div>
       ${c.accepted===0 ? `<div class="empty">Aún no hay inscritos aceptados, así que no hay puesto que calcular. Pruebas: ${c.events.map(e=>EV[e.id]||e.id).join(', ')}.</div>` : evs.length ? `<table><thead><tr><th>Prueba</th><th>Ya inscritos</th>${IDS.map(id=>`<th class="${CLS[id]}">${DATA.people[id].name}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table>`
         : `<div class="empty">Ninguno de los dos tiene resultados oficiales en las pruebas de esta competición.</div>`}
+      ${simBlock(c)}
     </section>`;
   }).join("");
 
@@ -285,7 +378,8 @@ function render(){
     `Datos en directo de la API pública de la WCA (cargados el ${DATA.genTime}): competiciones con fecha a partir de hoy y solo inscritos aceptados. ` +
     `El puesto se calcula como en la psych sheet de la WCA: por mejor media y, a igualdad o sin media, por single (las pruebas a ciegas, solo por single). ` +
     `«Ya inscritos» no cuenta a las personas elegidas. «Cada uno por separado» da el puesto si solo se inscribe esa persona; «Los dos inscritos» lo da si van los dos. Donde ya están inscritos los dos en una prueba (por ejemplo, el Campeonato de España), se cuenta siempre a ambos. ` +
-    `Quien no tiene resultado oficial en una prueba no recibe puesto en la psych sheet.`;
+    `Quien no tiene resultado oficial en una prueba no recibe puesto en la psych sheet. ` +
+    `«Opciones de podio»: simulación de ${SIMS} competiciones por prueba con el formato real (rondas, cortes y formato de cada ronda), sorteando para cada uno tiempos de sus últimos solves oficiales en esa prueba (unos 60, DNF incluidos). Solo se calcula cuando Alex o Marcos están entre los ${CAND} primeros de la psych sheet de esa prueba; la simulación cuenta a los dos como inscritos (si tienen resultados en la prueba) frente a los ${FIELD} mejores del resto. Es una estimación.`;
 }
 
 function bindSeg(id, key){
