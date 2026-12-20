@@ -62,6 +62,14 @@ td.n{color:var(--muted);font-variant-numeric:tabular-nums}
 .regmark{font-size:10.5px;font-weight:700;color:var(--ok);margin-left:6px}
 .foot{color:var(--muted);font-size:12px;margin-top:28px;line-height:1.6}
 .empty{padding:14px 16px;color:var(--muted)}
+tr.toprow td{padding:0 12px 12px;border-bottom:1px solid var(--line)}
+tr.hastop td{border-bottom:0}
+.top5{display:flex;flex-wrap:wrap;gap:6px;background:var(--bg);border-radius:10px;padding:8px 10px}
+.top5 .tl{font-size:11px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;width:100%;margin-bottom:2px}
+.t5{display:flex;gap:6px;align-items:baseline;font-size:12.5px;padding:3px 9px;border-radius:7px;background:var(--card);border:1px solid var(--line)}
+.t5 b{font-variant-numeric:tabular-nums} .t5 .pb{font-size:11.5px}
+.t5.a{border-color:var(--a);background:var(--a-soft);color:var(--a)} .t5.m{border-color:var(--m);background:var(--m-soft);color:var(--m)}
+.t5.a .pb,.t5.m .pb{color:inherit}
 @media (max-width:640px){th,td{padding:7px 8px}.pb{display:none}.rank{min-width:auto}}
 </style>
 </head>
@@ -132,14 +140,15 @@ async function load(ids){
     const events = w.events.map(e => e.id).map(ev => {
       const others = acc.filter(p => p.registration.eventIds.includes(ev) && !ids.includes(p.wcaId)).map(p => {
         const pb = {}; (p.personalBests||[]).filter(b=>b.eventId===ev).forEach(b=>pb[b.type]=b.best);
-        return keyOf(ev, pb.average??null, pb.single??null);
+        return {k: keyOf(ev, pb.average??null, pb.single??null), name: p.name, a: pb.average??null, s: pb.single??null};
       });
-      const row = {id:ev, n:others.length, p:{}}, ks = {};
+      const top = others.slice().sort((x,y)=>lt(x.k,y.k)?-1:lt(y.k,x.k)?1:0).slice(0,6);
+      const row = {id:ev, n:others.length, p:{}, top}, ks = {};
       ids.forEach(id => {
         const r = people[id].pr[ev] || {}; const a = r.average??null, s = r.single??null;
         const k = keyOf(ev,a,s); ks[id]=k;
         const has = SINGLE_EV.has(ev) ? s!=null : (a!=null || s!=null);
-        row.p[id] = {avg:a, single:s, has, solo: has ? others.filter(o=>lt(o,k)).length+1 : null};
+        row.p[id] = {k, avg:a, single:s, has, solo: has ? others.filter(o=>lt(o.k,k)).length+1 : null};
       });
       ids.forEach(id => { const o = ids.find(x=>x!==id);
         row.p[id].both = row.p[id].has ? row.p[id].solo + ((o && row.p[o].has && lt(ks[o],ks[id]))?1:0) : null; });
@@ -205,6 +214,27 @@ function cell(comp, ev, pid){
   return `<div class="cell"><span class="rank">${medal(r)}${r}º <small>/ ${total(comp,ev,pid)}</small></span><span class="pb">${pbTxt}</span>${regEv?'<span class="regmark">INSCRITO</span>':''}</div>`;
 }
 
+function timeTxt(ev, a, s){
+  if (SINGLE.has(ev)) return fmtTime(s, ev, "single") || "—";
+  if (a!=null) return fmtTime(a, ev, "average");
+  return s!=null ? `sin media · ${fmtTime(s, ev, "single")}` : "sin resultado";
+}
+function topRow(comp, ev){
+  // which of the chicos would be top 5?
+  const inTop = IDS.filter(id => ev.p[id].has && rankOf(comp, ev, id) <= 5);
+  if (!inTop.length) return "";
+  // chicos counted in this list: those in the top 5, plus the other one when he is counted too
+  const incl = new Set(inTop);
+  IDS.forEach(id => { if (ev.p[id].has && inTop.some(t => t!==id && otherIn(comp, ev, t))) incl.add(id); });
+  const list = ev.top.map(o => ({name:o.name, k:o.k, a:o.a, s:o.s, cls:""}))
+    .concat([...incl].map(id => ({name:DATA.people[id].name, k:ev.p[id].k, a:ev.p[id].avg, s:ev.p[id].single, cls:CLS[id]})))
+    .sort((x,y)=>lt(x.k,y.k)?-1:lt(y.k,x.k)?1:0);
+  let out = [], r = 0;
+  list.forEach((x,i) => { if (i===0 || lt(list[i-1].k, x.k)) r = i+1; if (r<=5) out.push({...x, r}); });
+  const items = out.map(x => `<span class="t5 ${x.cls}">${medal(x.r)}<b>${x.r}º</b> ${x.name} <span class="pb">${timeTxt(ev.id, x.a, x.s)}</span></span>`).join("");
+  return `<tr class="toprow"><td colspan="${2+IDS.length}"><div class="top5"><span class="tl">Top 5 de la psych sheet${incl.size>1 && st.mode!=="both" && !inTop.every(id=>otherIn(comp,ev,id)) ? " · contando a los dos" : ""}</span>${items}</div></td></tr>`;
+}
+
 function render(){
   const who = document.getElementById("who");
   who.innerHTML = IDS.map(id=>`<span class="chip ${CLS[id]}">${DATA.people[id].name} <a href="https://www.worldcubeassociation.org/persons/${id}" target="_blank" rel="noopener">${id}</a></span>`).join("");
@@ -240,8 +270,8 @@ function render(){
     const dm = d => `${d.getDate()} ${MONTHS[d.getMonth()]}`;
     tags.push(now < ro ? `<span class="tag">Inscripción abre el ${dm(ro)}</span>` : now > rc ? `<span class="tag">Inscripción cerrada</span>` : `<span class="tag">Inscripción abierta hasta el ${dm(rc)}</span>`);
     IDS.forEach(id => { if (c.registered[id]) tags.push(`<span class="tag reg">${DATA.people[id].name.split(" ")[0]} inscrito</span>`); });
-    const rows = evs.map(ev => `<tr><td><b>${EV[ev.id]||ev.id}</b>${SINGLE.has(ev.id)?' <span class="none">(por single)</span>':''}</td>
-      <td class="n">${ev.n}</td>${IDS.map(id=>`<td>${cell(c,ev,id)}</td>`).join("")}</tr>`).join("");
+    const rows = evs.map(ev => `<tr class="${topRow(c,ev)?'hastop':''}"><td><b>${EV[ev.id]||ev.id}</b>${SINGLE.has(ev.id)?' <span class="none">(por single)</span>':''}</td>
+      <td class="n">${ev.n}</td>${IDS.map(id=>`<td>${cell(c,ev,id)}</td>`).join("")}</tr>${topRow(c,ev)}`).join("");
     return `<section class="comp"><div class="ch"><div>
         <h2><a href="https://www.worldcubeassociation.org/competitions/${c.id}" target="_blank" rel="noopener">${c.name}</a></h2>
         <div class="meta">${fmtDate(c.start,c.end)} · ${c.city}</div></div>
