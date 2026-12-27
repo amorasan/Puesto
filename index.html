@@ -121,7 +121,7 @@ async function getJSON(u, tries=5){
   let last;
   for (let i=0;i<tries;i++){
     try {
-      const r = await fetch(API+u);
+      const r = await fetch(API+u, {cache:"no-store"});
       if (r.ok) return await r.json();
       last = new Error(r.status+" "+u);
       if (r.status!==429 && r.status<500) throw last;
